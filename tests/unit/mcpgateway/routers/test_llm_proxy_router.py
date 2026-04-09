@@ -199,3 +199,172 @@ async def test_list_models_empty(monkeypatch: pytest.MonkeyPatch):
 
     assert response["object"] == "list"
     assert response["data"] == []
+
+
+# ---------------------------------------------------------------------------
+# Responses API endpoint tests
+# ---------------------------------------------------------------------------
+
+
+def _make_responses_request(**kwargs) -> "ResponsesAPIRequest":
+    from mcpgateway.llm_schemas import ResponsesAPIRequest
+
+    defaults = dict(model="gpt-4.1", input="Say hello")
+    defaults.update(kwargs)
+    return ResponsesAPIRequest(**defaults)
+
+
+def _make_responses_response() -> "ResponsesAPIResponse":
+    import time
+
+    from mcpgateway.llm_schemas import ResponsesAPIResponse, ResponsesAPIUsage, ResponsesOutputMessage, ResponsesOutputText
+
+    return ResponsesAPIResponse(
+        id="resp_abc123",
+        created_at=int(time.time()),
+        model="gpt-4.1",
+        status="completed",
+        output=[
+            ResponsesOutputMessage(
+                id="msg_001",
+                status="completed",
+                role="assistant",
+                content=[ResponsesOutputText(text="Hello!")],
+            )
+        ],
+        usage=ResponsesAPIUsage(input_tokens=5, output_tokens=3, total_tokens=8),
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_response_denies_without_llm_invoke_permission(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+    mock_permission_service.check_permission = AsyncMock(return_value=False)
+
+    request = _make_responses_request()
+    create_response = AsyncMock()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", create_response)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 403
+    assert "Access denied" in excinfo.value.detail
+    create_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_response_streaming_disabled(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", False)
+
+    request = _make_responses_request(stream=True)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_create_response_success(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    expected = _make_responses_response()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(return_value=expected))
+
+    result = await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert result.id == "resp_abc123"
+    assert mock_permission_service.check_permission.await_count == 1
+    assert mock_permission_service.check_permission.await_args.kwargs["permission"] == "llm.invoke"
+
+
+@pytest.mark.asyncio
+async def test_create_response_streaming_success(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request(stream=True)
+
+    async def fake_stream(db, req):
+        yield "event: response.created\ndata: {}\n\n"
+
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response_stream", fake_stream)
+
+    result = await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert isinstance(result, StreamingResponse)
+    assert result.media_type == "text/event-stream"
+
+
+@pytest.mark.asyncio
+async def test_create_response_model_not_found(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(side_effect=LLMModelNotFoundError("missing")))
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_create_response_provider_not_found(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    from mcpgateway.services.llm_provider_service import LLMProviderNotFoundError
+
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(side_effect=LLMProviderNotFoundError("no provider")))
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_create_response_auth_error(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    from mcpgateway.services.llm_proxy_service import LLMProxyAuthError
+
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(side_effect=LLMProxyAuthError("bad key")))
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_create_response_proxy_request_error(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    from mcpgateway.services.llm_proxy_service import LLMProxyRequestError
+
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(side_effect=LLMProxyRequestError("timeout")))
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_create_response_unexpected_error(monkeypatch: pytest.MonkeyPatch, mock_permission_service):
+    monkeypatch.setattr(llm_proxy_router.settings, "llm_streaming_enabled", True)
+
+    request = _make_responses_request()
+    monkeypatch.setattr(llm_proxy_router.llm_proxy_service, "create_response", AsyncMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(HTTPException) as excinfo:
+        await llm_proxy_router.create_response(request, db=MagicMock(), current_user=USER_CTX)
+
+    assert excinfo.value.status_code == 500
+    assert "Internal error" in excinfo.value.detail
+

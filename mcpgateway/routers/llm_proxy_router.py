@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 # First-Party
 from mcpgateway.config import settings
 from mcpgateway.db import get_db
-from mcpgateway.llm_schemas import ChatCompletionRequest, ChatCompletionResponse
+from mcpgateway.llm_schemas import ChatCompletionRequest, ChatCompletionResponse, ResponsesAPIRequest, ResponsesAPIResponse
 from mcpgateway.middleware.rbac import get_current_user_with_permissions, require_permission
 from mcpgateway.services.llm_provider_service import (
     LLMModelNotFoundError,
@@ -173,3 +173,77 @@ async def list_models(
         "object": "list",
         "data": model_list,
     }
+
+
+@llm_proxy_router.post(
+    "/responses",
+    response_model=ResponsesAPIResponse,
+    summary="Create Response",
+    description="Create a response using the OpenAI Responses API format. Routes to the native Responses API for OpenAI-family providers, or translates via Chat Completions for others.",
+    responses={
+        200: {"description": "Response object or streaming SSE events"},
+        400: {"description": "Invalid request"},
+        401: {"description": "Authentication required"},
+        404: {"description": "Model not found"},
+        500: {"description": "Provider error"},
+    },
+)
+@require_permission("llm.invoke")
+async def create_response(
+    request: ResponsesAPIRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user_with_permissions),
+):
+    """Create a response using the OpenAI Responses API.
+
+    This endpoint is compatible with the OpenAI Responses API (POST /v1/responses).
+    For OpenAI and Azure OpenAI providers the request is forwarded directly.
+    For other providers it is translated to and from the Chat Completions format.
+
+    Args:
+        request: Responses API request.
+        db: Database session.
+        current_user: Authenticated user.
+
+    Returns:
+        ResponsesAPIResponse or StreamingResponse for streaming requests.
+
+    Raises:
+        HTTPException: If model not found, streaming disabled, or provider error.
+    """
+    if request.stream and not settings.llm_streaming_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Streaming is disabled in gateway configuration",
+        )
+
+    try:
+        if request.stream:
+            return StreamingResponse(
+                llm_proxy_service.create_response_stream(db, request),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        else:
+            return await llm_proxy_service.create_response(db, request)
+
+    except LLMModelNotFoundError as e:
+        logger.warning(f"Model not found: {request.model}")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except LLMProviderNotFoundError as e:
+        logger.warning(f"Provider not found for model: {request.model}")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except LLMProxyAuthError as e:
+        logger.error(f"Authentication error: {e}")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
+    except LLMProxyRequestError as e:
+        logger.error(f"Proxy request error: {e}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
+    except Exception as e:
+        logger.error(f"Unexpected error in create response: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Internal error: {str(e)}")
+

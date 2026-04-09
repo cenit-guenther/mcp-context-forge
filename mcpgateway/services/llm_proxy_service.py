@@ -30,6 +30,11 @@ from mcpgateway.llm_schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
+    ResponsesAPIRequest,
+    ResponsesAPIResponse,
+    ResponsesAPIUsage,
+    ResponsesOutputMessage,
+    ResponsesOutputText,
     UsageStats,
 )
 from mcpgateway.observability import create_span, set_span_attribute
@@ -866,3 +871,410 @@ class LLMProxyService:
             }
 
         return orjson.dumps(chunk).decode()
+
+    # ------------------------------------------------------------------
+    # Responses API support
+    # ------------------------------------------------------------------
+
+    _PASSTHROUGH_PROVIDER_TYPES = {
+        LLMProviderType.OPENAI,
+        LLMProviderType.AZURE_OPENAI,
+        LLMProviderType.OPENAI_COMPATIBLE,
+    }
+
+    def _responses_input_to_messages(self, request: ResponsesAPIRequest) -> list:
+        """Convert a Responses API request input to a list of ChatMessage objects.
+
+        ``instructions`` is prepended as a ``system`` message.  String
+        ``input`` is mapped to a single ``user`` message.  List input items
+        with a recognised ``role`` field are mapped directly; other item types
+        are serialised as user text.
+
+        Args:
+            request: Responses API request.
+
+        Returns:
+            List of ChatMessage objects for the Chat Completions path.
+        """
+        messages: list = []
+
+        if request.instructions:
+            messages.append(ChatMessage(role="system", content=request.instructions))
+
+        if isinstance(request.input, str):
+            messages.append(ChatMessage(role="user", content=request.input))
+        else:
+            for item in request.input:
+                if isinstance(item, dict):
+                    role = item.get("role", "user")
+                    content = item.get("content", "")
+                    if isinstance(content, list):
+                        texts = []
+                        for block in content:
+                            if isinstance(block, dict):
+                                texts.append(block.get("text", block.get("input_text", "")))
+                            else:
+                                texts.append(str(block))
+                        content = " ".join(filter(None, texts))
+                    messages.append(ChatMessage(role=role, content=content or ""))
+                else:
+                    role = getattr(item, "role", "user")
+                    raw_content = getattr(item, "content", "")
+                    if isinstance(raw_content, list):
+                        texts = []
+                        for block in raw_content:
+                            if isinstance(block, dict):
+                                texts.append(block.get("text", block.get("input_text", "")))
+                            elif hasattr(block, "text"):
+                                texts.append(block.text)
+                            else:
+                                texts.append(str(block))
+                        raw_content = " ".join(filter(None, texts))
+                    messages.append(ChatMessage(role=role, content=raw_content or ""))
+
+        return messages
+
+    def _build_openai_responses_request(
+        self,
+        request: ResponsesAPIRequest,
+        provider: LLMProvider,
+        model: LLMModel,
+    ) -> Tuple[str, Dict[str, str], Dict[str, Any]]:
+        """Build a pass-through request for OpenAI-family Responses API.
+
+        Args:
+            request: Responses API request.
+            provider: LLM provider.
+            model: LLM model.
+
+        Returns:
+            Tuple of (url, headers, body).
+        """
+        api_key = self._get_api_key(provider)
+        provider_config = decrypt_provider_config_for_runtime(provider.config)
+
+        if provider.provider_type == LLMProviderType.AZURE_OPENAI:
+            deployment_name = provider_config.get("deployment_name") or provider_config.get("deployment") or model.model_id
+            resource_name = provider_config.get("resource_name", "")
+            api_version = provider_config.get("api_version") or provider.api_version or "2025-04-01-preview"
+            if not provider.api_base and resource_name:
+                base_url = f"https://{resource_name}.openai.azure.com"
+            else:
+                base_url = provider.api_base or ""
+            url = f"{base_url.rstrip('/')}/openai/deployments/{deployment_name}/responses?api-version={api_version}"
+            headers: Dict[str, str] = {
+                "Content-Type": "application/json",
+                "api-key": api_key or "",
+            }
+        else:
+            base_url = provider.api_base or "https://api.openai.com/v1"
+            url = f"{base_url.rstrip('/')}/responses"
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        body: Dict[str, Any] = {
+            "model": model.model_id,
+            "input": request.input if isinstance(request.input, str) else [
+                (i.model_dump() if hasattr(i, "model_dump") else i) for i in request.input
+            ],
+        }
+
+        if request.instructions is not None:
+            body["instructions"] = request.instructions
+        if request.previous_response_id is not None:
+            body["previous_response_id"] = request.previous_response_id
+        if request.tools is not None:
+            body["tools"] = [
+                (t.model_dump(exclude_none=True) if hasattr(t, "model_dump") else t)
+                for t in request.tools
+            ]
+        if request.temperature is not None:
+            body["temperature"] = request.temperature
+        elif provider.default_temperature:
+            body["temperature"] = provider.default_temperature
+        if request.max_output_tokens is not None:
+            body["max_output_tokens"] = request.max_output_tokens
+        elif provider.default_max_tokens:
+            body["max_output_tokens"] = provider.default_max_tokens
+        if request.stream:
+            body["stream"] = True
+        if request.store is not None:
+            body["store"] = request.store
+        if request.user is not None:
+            body["user"] = request.user
+        if request.top_p is not None:
+            body["top_p"] = request.top_p
+        if request.truncation is not None:
+            body["truncation"] = request.truncation
+
+        return url, headers, body
+
+    def _transform_openai_responses_response(self, data: Dict[str, Any]) -> ResponsesAPIResponse:
+        """Parse a native OpenAI Responses API JSON response.
+
+        Args:
+            data: Raw JSON response from the OpenAI Responses API.
+
+        Returns:
+            ResponsesAPIResponse in standard format.
+        """
+        usage_data = data.get("usage", {})
+        usage = ResponsesAPIUsage(
+            input_tokens=usage_data.get("input_tokens", 0),
+            output_tokens=usage_data.get("output_tokens", 0),
+            total_tokens=usage_data.get("total_tokens", 0),
+            input_tokens_details=usage_data.get("input_tokens_details"),
+            output_tokens_details=usage_data.get("output_tokens_details"),
+        )
+        return ResponsesAPIResponse(
+            id=data.get("id", f"resp_{uuid.uuid4().hex[:24]}"),
+            object=data.get("object", "response"),
+            created_at=data.get("created_at", int(time.time())),
+            model=data.get("model", "unknown"),
+            status=data.get("status", "completed"),
+            output=data.get("output", []),
+            usage=usage,
+            instructions=data.get("instructions"),
+            error=data.get("error"),
+        )
+
+    def _chat_response_to_responses_api(
+        self,
+        response: ChatCompletionResponse,
+        request: ResponsesAPIRequest,
+    ) -> ResponsesAPIResponse:
+        """Convert a ChatCompletionResponse to Responses API format.
+
+        Used on the translate path (Anthropic, Ollama, etc.) so callers of
+        ``POST /v1/responses`` always receive a consistent response object.
+
+        Args:
+            response: Chat completion response from the translate path.
+            request: Original Responses API request (for metadata).
+
+        Returns:
+            ResponsesAPIResponse.
+        """
+        output_items: list = []
+        for choice in response.choices:
+            text = choice.message.content or ""
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            content_parts: list = [ResponsesOutputText(type="output_text", text=text)]
+            output_items.append(
+                ResponsesOutputMessage(
+                    type="message",
+                    id=msg_id,
+                    status="completed",
+                    role="assistant",
+                    content=content_parts,
+                )
+            )
+
+        usage: Optional[ResponsesAPIUsage] = None
+        if response.usage:
+            usage = ResponsesAPIUsage(
+                input_tokens=response.usage.prompt_tokens,
+                output_tokens=response.usage.completion_tokens,
+                total_tokens=response.usage.total_tokens,
+            )
+
+        return ResponsesAPIResponse(
+            id=response.id.replace("chatcmpl-", "resp_"),
+            object="response",
+            created_at=response.created,
+            model=response.model,
+            status="completed",
+            output=output_items,
+            usage=usage,
+            instructions=request.instructions,
+        )
+
+    async def create_response(
+        self,
+        db,
+        request: ResponsesAPIRequest,
+    ) -> ResponsesAPIResponse:
+        """Process a non-streaming Responses API request.
+
+        Routes to the native OpenAI Responses API for OpenAI-family providers,
+        or translates via Chat Completions for all others.
+
+        Args:
+            db: Database session.
+            request: Responses API request.
+
+        Returns:
+            ResponsesAPIResponse.
+
+        Raises:
+            LLMProxyRequestError: If request fails.
+        """
+        if not self._client:
+            await self.initialize()
+
+        provider, model = self._resolve_model(db, request.model)
+
+        span_attributes = {
+            "langfuse.observation.type": "generation",
+            "gen_ai.system": _provider_trace_system(provider),
+            "gen_ai.request.model": model.model_id,
+            "llm.provider.id": str(provider.id),
+            "llm.provider.type": _provider_trace_system(provider),
+            "llm.model.id": str(model.id),
+            "llm.api": "responses",
+        }
+
+        if provider.provider_type in self._PASSTHROUGH_PROVIDER_TYPES:
+            url, headers, body = self._build_openai_responses_request(request, provider, model)
+            body["stream"] = False
+
+            try:
+                SecurityValidator.validate_url(url, "LLM provider URL")
+            except ValueError as url_err:
+                raise LLMProxyRequestError(f"Invalid LLM provider URL: {url_err}") from url_err
+
+            with create_span("llm.proxy.responses", span_attributes) as span:
+                try:
+                    http_response = await self._client.post(url, headers=headers, json=body)
+                    http_response.raise_for_status()
+                    data = http_response.json()
+                    result = self._transform_openai_responses_response(data)
+
+                    if span:
+                        set_span_attribute(span, "gen_ai.response.model", result.model)
+
+                    return result
+                except httpx.HTTPStatusError as e:
+                    logger.error(f"Responses API request failed: {e.response.status_code} - {e.response.text}")
+                    raise LLMProxyRequestError(f"Request failed: {e.response.status_code}")
+                except httpx.RequestError as e:
+                    logger.error(f"Responses API connection error: {e}")
+                    raise LLMProxyRequestError(f"Connection error: {str(e)}")
+        else:
+            # Translate path: Responses API → Chat Completions → Responses API
+            messages = self._responses_input_to_messages(request)
+            chat_request = ChatCompletionRequest(
+                model=request.model,
+                messages=messages,
+                temperature=request.temperature,
+                max_tokens=request.max_output_tokens,
+                stream=False,
+                top_p=request.top_p,
+            )
+            chat_response = await self.chat_completion(db, chat_request)
+            return self._chat_response_to_responses_api(chat_response, request)
+
+    async def create_response_stream(
+        self,
+        db,
+        request: ResponsesAPIRequest,
+    ) -> AsyncGenerator[str, None]:
+        """Process a streaming Responses API request.
+
+        For OpenAI-family providers, passes SSE events through directly.
+        For other providers, translates Chat Completions stream chunks into
+        minimal Responses API SSE events.
+
+        Args:
+            db: Database session.
+            request: Responses API request.
+
+        Yields:
+            SSE-formatted string events in Responses API format.
+
+        Raises:
+            LLMProxyRequestError: If request fails.
+        """
+        if not self._client:
+            await self.initialize()
+
+        provider, model = self._resolve_model(db, request.model)
+
+        response_id = f"resp_{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+
+        span_attributes = {
+            "langfuse.observation.type": "generation",
+            "gen_ai.system": _provider_trace_system(provider),
+            "gen_ai.request.model": model.model_id,
+            "llm.provider.id": str(provider.id),
+            "llm.provider.type": _provider_trace_system(provider),
+            "llm.model.id": str(model.id),
+            "llm.api": "responses",
+            "llm.stream": True,
+        }
+
+        if provider.provider_type in self._PASSTHROUGH_PROVIDER_TYPES:
+            # Pass-through: stream native Responses API SSE events unchanged
+            url, headers, body = self._build_openai_responses_request(request, provider, model)
+            body["stream"] = True
+
+            try:
+                SecurityValidator.validate_url(url, "LLM provider URL")
+            except ValueError as url_err:
+                raise LLMProxyRequestError(f"Invalid LLM provider URL: {url_err}") from url_err
+
+            with create_span("llm.proxy.responses", span_attributes):
+                try:
+                    async with self._client.stream("POST", url, headers=headers, json=body) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if line:
+                                yield f"{line}\n\n" if not line.endswith("\n") else line
+                except httpx.HTTPStatusError as e:
+                    error_event = orjson.dumps({"type": "error", "error": {"message": f"Request failed: {e.response.status_code}"}}).decode()
+                    yield f"data: {error_event}\n\n"
+                except httpx.RequestError as e:
+                    error_event = orjson.dumps({"type": "error", "error": {"message": f"Connection error: {str(e)}"}}).decode()
+                    yield f"data: {error_event}\n\n"
+        else:
+            # Translate path: wrap Chat Completions stream in Responses API events
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            item_index = 0
+            content_index = 0
+
+            yield f"event: response.created\ndata: {orjson.dumps({'type': 'response.created', 'response': {'id': response_id, 'object': 'response', 'created_at': created, 'model': model.model_id, 'status': 'in_progress', 'output': [], 'usage': None}}).decode()}\n\n"
+
+            yield f"event: response.output_item.added\ndata: {orjson.dumps({'type': 'response.output_item.added', 'output_index': item_index, 'item': {'type': 'message', 'id': msg_id, 'status': 'in_progress', 'role': 'assistant', 'content': []}}).decode()}\n\n"
+
+            yield f"event: response.content_part.added\ndata: {orjson.dumps({'type': 'response.content_part.added', 'output_index': item_index, 'content_index': content_index, 'part': {'type': 'output_text', 'text': ''}}).decode()}\n\n"
+
+            messages = self._responses_input_to_messages(request)
+            chat_request = ChatCompletionRequest(
+                model=request.model,
+                messages=messages,
+                temperature=request.temperature,
+                max_tokens=request.max_output_tokens,
+                stream=True,
+                top_p=request.top_p,
+            )
+
+            full_text = ""
+
+            with create_span("llm.proxy.responses", span_attributes):
+                async for sse_line in self.chat_completion_stream(db, chat_request):
+                    if not sse_line.startswith("data:"):
+                        continue
+                    data_str = sse_line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = orjson.loads(data_str)
+                    except orjson.JSONDecodeError:
+                        continue
+                    for choice in chunk.get("choices", []):
+                        text_delta = choice.get("delta", {}).get("content", "")
+                        if text_delta:
+                            full_text += text_delta
+                            yield f"event: response.output_text.delta\ndata: {orjson.dumps({'type': 'response.output_text.delta', 'output_index': item_index, 'content_index': content_index, 'delta': text_delta}).decode()}\n\n"
+
+            yield f"event: response.output_text.done\ndata: {orjson.dumps({'type': 'response.output_text.done', 'output_index': item_index, 'content_index': content_index, 'text': full_text}).decode()}\n\n"
+
+            yield f"event: response.content_part.done\ndata: {orjson.dumps({'type': 'response.content_part.done', 'output_index': item_index, 'content_index': content_index, 'part': {'type': 'output_text', 'text': full_text}}).decode()}\n\n"
+
+            yield f"event: response.output_item.done\ndata: {orjson.dumps({'type': 'response.output_item.done', 'output_index': item_index, 'item': {'type': 'message', 'id': msg_id, 'status': 'completed', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': full_text, 'annotations': []}]}}).decode()}\n\n"
+
+            yield f"event: response.completed\ndata: {orjson.dumps({'type': 'response.completed', 'response': {'id': response_id, 'object': 'response', 'created_at': created, 'model': model.model_id, 'status': 'completed', 'output': [{'type': 'message', 'id': msg_id, 'status': 'completed', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': full_text, 'annotations': []}]}], 'usage': None}}).decode()}\n\n"
+
+            yield "data: [DONE]\n\n"

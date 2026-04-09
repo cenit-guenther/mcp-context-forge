@@ -578,6 +578,153 @@ class ChatCompletionChunk(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Responses API Schemas (OpenAI Responses API compatible)
+# ---------------------------------------------------------------------------
+
+
+class ResponsesInputTextContent(BaseModel):
+    """Text content block in a Responses API input message."""
+
+    type: Literal["input_text"] = "input_text"
+    text: str = Field(..., description="Text content")
+
+
+class ResponsesInputImageContent(BaseModel):
+    """Image URL content block in a Responses API input message."""
+
+    type: Literal["input_image"] = "input_image"
+    image_url: Optional[str] = Field(None, description="URL of the image")
+    detail: Optional[str] = Field(None, description="Image detail level")
+
+
+class ResponsesInputMessageItem(BaseModel):
+    """A single input message item (role + content) in Responses API format."""
+
+    type: Literal["message"] = "message"
+    role: Literal["user", "assistant", "system"] = Field(..., description="Message role")
+    content: Union[str, List[Union[ResponsesInputTextContent, ResponsesInputImageContent, Dict[str, Any]]]] = Field(
+        ..., description="Message content"
+    )
+
+
+class ResponsesBuiltInTool(BaseModel):
+    """A built-in Responses API tool (web_search, file_search, computer_use, etc.)."""
+
+    type: str = Field(..., description="Tool type (e.g. web_search_preview, file_search, computer_use_preview)")
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ResponsesFunctionTool(BaseModel):
+    """A function tool in Responses API format."""
+
+    type: Literal["function"] = "function"
+    name: str = Field(..., description="Function name")
+    description: Optional[str] = Field(None, description="Function description")
+    parameters: Dict[str, Any] = Field(default_factory=dict, description="JSON Schema for parameters")
+    strict: Optional[bool] = Field(None, description="Strict mode for schema validation")
+
+
+ResponsesToolDefinition = Union[ResponsesFunctionTool, ResponsesBuiltInTool]
+
+
+class ResponsesAPIRequest(BaseModel):
+    """Request for the OpenAI Responses API (POST /v1/responses)."""
+
+    model: str = Field(..., description="Model ID to use")
+    input: Union[str, List[Union[ResponsesInputMessageItem, Dict[str, Any]]]] = Field(
+        ..., description="Input text or array of input items"
+    )
+    instructions: Optional[str] = Field(None, description="System-level instructions (equivalent to system message)")
+    previous_response_id: Optional[str] = Field(None, description="ID of previous response for multi-turn conversation")
+    tools: Optional[List[Union[ResponsesFunctionTool, ResponsesBuiltInTool, Dict[str, Any]]]] = Field(
+        None, description="Tools available to the model"
+    )
+    temperature: Optional[float] = Field(None, ge=0.0, le=2.0, description="Sampling temperature")
+    max_output_tokens: Optional[int] = Field(None, ge=1, description="Maximum output tokens")
+    stream: bool = Field(default=False, description="Enable streaming response")
+    store: Optional[bool] = Field(None, description="Whether to store the response")
+    user: Optional[str] = Field(None, description="User identifier")
+    top_p: Optional[float] = Field(None, ge=0.0, le=1.0, description="Nucleus sampling")
+    truncation: Optional[str] = Field(None, description="Truncation strategy")
+
+
+class ResponsesOutputTextAnnotation(BaseModel):
+    """Annotation on output text (e.g. citations)."""
+
+    type: str = Field(..., description="Annotation type")
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ResponsesOutputText(BaseModel):
+    """A text content part in a Responses API output message."""
+
+    type: Literal["output_text"] = "output_text"
+    text: str = Field(default="", description="Text content")
+    annotations: List[ResponsesOutputTextAnnotation] = Field(default_factory=list, description="Annotations on the text")
+
+
+class ResponsesOutputRefusal(BaseModel):
+    """A refusal content part in a Responses API output message."""
+
+    type: Literal["refusal"] = "refusal"
+    refusal: str = Field(..., description="Refusal message")
+
+
+class ResponsesOutputFunctionCall(BaseModel):
+    """A function tool call output item."""
+
+    type: Literal["function_call"] = "function_call"
+    id: str = Field(..., description="Unique ID for this tool call")
+    call_id: str = Field(..., description="Call ID returned by the model")
+    name: str = Field(..., description="Function name called")
+    arguments: str = Field(..., description="JSON-encoded arguments")
+    status: Optional[str] = Field(None, description="Call status")
+
+
+class ResponsesOutputMessage(BaseModel):
+    """A message output item in a Responses API response."""
+
+    type: Literal["message"] = "message"
+    id: str = Field(..., description="Unique message ID")
+    status: str = Field(default="completed", description="Message status")
+    role: Literal["assistant"] = "assistant"
+    content: List[Union[ResponsesOutputText, ResponsesOutputRefusal, Dict[str, Any]]] = Field(
+        default_factory=list, description="Content parts"
+    )
+
+
+ResponsesOutputItem = Union[ResponsesOutputMessage, ResponsesOutputFunctionCall, Dict[str, Any]]
+
+
+class ResponsesAPIUsage(BaseModel):
+    """Token usage for a Responses API response."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    input_tokens_details: Optional[Dict[str, Any]] = None
+    output_tokens_details: Optional[Dict[str, Any]] = None
+
+
+class ResponsesAPIResponse(BaseModel):
+    """Response from the OpenAI Responses API."""
+
+    id: str = Field(..., description="Unique response ID")
+    object: str = "response"
+    created_at: int = Field(..., description="Unix timestamp of creation")
+    model: str = Field(..., description="Model used")
+    status: str = Field(default="completed", description="Response status")
+    output: List[Union[ResponsesOutputMessage, ResponsesOutputFunctionCall, Dict[str, Any]]] = Field(
+        default_factory=list, description="Output items"
+    )
+    usage: Optional[ResponsesAPIUsage] = None
+    instructions: Optional[str] = None
+    error: Optional[Dict[str, Any]] = None
+
+
+# ---------------------------------------------------------------------------
 # Embedding Schemas
 # ---------------------------------------------------------------------------
 

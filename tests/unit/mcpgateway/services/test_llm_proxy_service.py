@@ -1443,3 +1443,196 @@ async def test_chat_completion_stream_sets_langfuse_output_when_enabled(service)
     assert attrs["llm.stream"] is True
     output_attr = next(call.args[1] for call in span.set_attribute.call_args_list if call.args[0] == "langfuse.observation.output")
     assert "choices" in output_attr
+
+
+# ---------------------------------------------------------------------------
+# Responses API tests
+# ---------------------------------------------------------------------------
+
+
+def _make_responses_req(**kwargs):
+    from mcpgateway.llm_schemas import ResponsesAPIRequest
+    defaults = dict(model="gpt-4.1", input="Hello")
+    defaults.update(kwargs)
+    return ResponsesAPIRequest(**defaults)
+
+
+def _make_chat_resp(text="Hi there"):
+    import time
+    from mcpgateway.llm_schemas import ChatChoice, ChatCompletionResponse, ChatMessage, UsageStats
+    return ChatCompletionResponse(
+        id="chatcmpl-abc",
+        created=int(time.time()),
+        model="gpt-4.1",
+        choices=[ChatChoice(index=0, message=ChatMessage(role="assistant", content=text), finish_reason="stop")],
+        usage=UsageStats(prompt_tokens=5, completion_tokens=3, total_tokens=8),
+    )
+
+
+# _responses_input_to_messages ------------------------------------------
+
+def test_responses_input_str_only(service):
+    req = _make_responses_req(input="Tell me a joke")
+    msgs = service._responses_input_to_messages(req)
+    assert len(msgs) == 1
+    assert msgs[0].role == "user"
+    assert msgs[0].content == "Tell me a joke"
+
+
+def test_responses_input_str_with_instructions(service):
+    req = _make_responses_req(input="Hi", instructions="Be brief")
+    msgs = service._responses_input_to_messages(req)
+    assert msgs[0].role == "system"
+    assert msgs[0].content == "Be brief"
+    assert msgs[1].role == "user"
+
+
+def test_responses_input_list_of_dicts(service):
+    req = _make_responses_req(input=[{"role": "user", "content": "Hello"}])
+    msgs = service._responses_input_to_messages(req)
+    assert msgs[0].role == "user"
+    assert msgs[0].content == "Hello"
+
+
+def test_responses_input_list_content_blocks(service):
+    req = _make_responses_req(input=[{"role": "user", "content": [{"text": "part1"}, {"text": "part2"}]}])
+    msgs = service._responses_input_to_messages(req)
+    assert "part1" in msgs[0].content
+    assert "part2" in msgs[0].content
+
+
+# _chat_response_to_responses_api ----------------------------------------
+
+def test_chat_response_to_responses_api_basic(service):
+    req = _make_responses_req()
+    chat_resp = _make_chat_resp("Hello!")
+    result = service._chat_response_to_responses_api(chat_resp, req)
+    assert result.object == "response"
+    assert result.status == "completed"
+    assert len(result.output) == 1
+    msg = result.output[0]
+    assert msg.role == "assistant"
+    assert msg.content[0].text == "Hello!"
+
+
+def test_chat_response_to_responses_api_usage(service):
+    req = _make_responses_req()
+    chat_resp = _make_chat_resp()
+    result = service._chat_response_to_responses_api(chat_resp, req)
+    assert result.usage.input_tokens == 5
+    assert result.usage.output_tokens == 3
+    assert result.usage.total_tokens == 8
+
+
+def test_chat_response_to_responses_api_instructions_preserved(service):
+    req = _make_responses_req(instructions="Be concise")
+    chat_resp = _make_chat_resp()
+    result = service._chat_response_to_responses_api(chat_resp, req)
+    assert result.instructions == "Be concise"
+
+
+# _transform_openai_responses_response ----------------------------------
+
+def test_transform_openai_responses_response(service):
+    import time
+    data = {
+        "id": "resp_xyz",
+        "object": "response",
+        "created_at": int(time.time()),
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Hi", "annotations": []}]}],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    result = service._transform_openai_responses_response(data)
+    assert result.id == "resp_xyz"
+    assert result.model == "gpt-4.1"
+    assert result.usage.input_tokens == 10
+    assert result.usage.output_tokens == 5
+
+
+# create_response – translate path (Anthropic/Ollama) -------------------
+
+@pytest.mark.asyncio
+async def test_create_response_translate_path(service):
+    """Anthropic provider uses translate path (chat_completion → responses)."""
+    provider = _make_provider(provider_type=LLMProviderType.ANTHROPIC)
+    model = _make_model(model_id="claude-3")
+    service._resolve_model = MagicMock(return_value=(provider, model))
+    service.chat_completion = AsyncMock(return_value=_make_chat_resp("Bonjour"))
+
+    req = _make_responses_req(model="claude-3", input="Say hi in French")
+    result = await service.create_response(MagicMock(), req)
+
+    assert result.object == "response"
+    assert result.status == "completed"
+    assert result.output[0].content[0].text == "Bonjour"
+    service.chat_completion.assert_awaited_once()
+
+
+# create_response – pass-through path (OpenAI) --------------------------
+
+@pytest.mark.asyncio
+async def test_create_response_passthrough_path(service):
+    """OpenAI provider uses pass-through to native Responses API."""
+    import time
+    provider = _make_provider(provider_type=LLMProviderType.OPENAI)
+    model = _make_model(model_id="gpt-4.1")
+    service._resolve_model = MagicMock(return_value=(provider, model))
+
+    native_response_data = {
+        "id": "resp_pass",
+        "object": "response",
+        "created_at": int(time.time()),
+        "model": "gpt-4.1",
+        "status": "completed",
+        "output": [],
+        "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+    }
+
+    mock_http_response = MagicMock()
+    mock_http_response.raise_for_status = MagicMock()
+    mock_http_response.json.return_value = native_response_data
+
+    service._client = AsyncMock()
+    service._client.post = AsyncMock(return_value=mock_http_response)
+
+    from unittest.mock import patch
+    with patch("mcpgateway.services.llm_proxy_service.SecurityValidator"):
+        req = _make_responses_req(model="gpt-4.1", input="Hello")
+        result = await service.create_response(MagicMock(), req)
+
+    assert result.id == "resp_pass"
+    assert result.model == "gpt-4.1"
+    service._client.post.assert_awaited_once()
+
+
+# create_response_stream – translate path  ------------------------------
+
+@pytest.mark.asyncio
+async def test_create_response_stream_translate_path(service):
+    """Translate path emits Responses API SSE events wrapping chat stream."""
+    provider = _make_provider(provider_type=LLMProviderType.ANTHROPIC)
+    model = _make_model(model_id="claude-3")
+    service._resolve_model = MagicMock(return_value=(provider, model))
+
+    async def fake_chat_stream(db, req):
+        yield 'data: {"choices": [{"delta": {"content": "Hello"}}]}\n\n'
+        yield 'data: {"choices": [{"delta": {"content": " world"}}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    service.chat_completion_stream = fake_chat_stream
+
+    req = _make_responses_req(model="claude-3", input="Hi", stream=True)
+    events = []
+    async for chunk in service.create_response_stream(MagicMock(), req):
+        events.append(chunk)
+
+    event_types = [e for e in events if "response.output_text.delta" in e]
+    assert len(event_types) == 2
+
+    completed = [e for e in events if "response.completed" in e]
+    assert completed
+
+    done = [e for e in events if "[DONE]" in e]
+    assert done
