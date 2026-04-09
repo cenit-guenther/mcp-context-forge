@@ -186,6 +186,23 @@ class LLMProxyService:
 
         return provider, model
 
+    def validate_model(self, db: Session, model_id: str) -> None:
+        """Eagerly validate that a model exists and its provider is enabled.
+
+        Intended for use before creating a ``StreamingResponse`` so that model
+        resolution errors can be surfaced as proper HTTP error codes instead of
+        crashing inside the ASGI send loop.
+
+        Args:
+            db: Database session.
+            model_id: Model identifier to validate.
+
+        Raises:
+            LLMModelNotFoundError: If the model is not found or is disabled.
+            LLMProviderNotFoundError: If the associated provider is not found or disabled.
+        """
+        self._resolve_model(db, model_id)
+
     def _get_api_key(self, provider: LLMProvider) -> Optional[str]:
         """Extract API key from provider.
 

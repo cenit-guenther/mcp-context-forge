@@ -84,7 +84,9 @@ async def chat_completions(
 
     try:
         if request.stream:
-            # Return streaming response
+            # Eagerly validate the model so errors surface as HTTP codes,
+            # not as ASGI crashes inside StreamingResponse iteration.
+            llm_proxy_service.validate_model(db, request.model)
             return StreamingResponse(
                 llm_proxy_service.chat_completion_stream(db, request),
                 media_type="text/event-stream",
@@ -219,6 +221,9 @@ async def create_response(
 
     try:
         if request.stream:
+            # Eagerly validate the model so errors surface as HTTP codes,
+            # not as ASGI crashes inside StreamingResponse iteration.
+            llm_proxy_service.validate_model(db, request.model)
             return StreamingResponse(
                 llm_proxy_service.create_response_stream(db, request),
                 media_type="text/event-stream",
