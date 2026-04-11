@@ -11,7 +11,7 @@ import pytest
 
 # First-Party
 from mcpgateway.db import LLMProviderType
-from mcpgateway.llm_schemas import ChatCompletionRequest, ChatMessage
+from mcpgateway.llm_schemas import ChatCompletionRequest, ChatMessage, ResponsesAPIRequest
 from mcpgateway.services.llm_proxy_service import (
     LLMModelNotFoundError,
     LLMProxyRequestError,
@@ -136,6 +136,26 @@ def test_build_azure_request(service, monkeypatch: pytest.MonkeyPatch):
     assert "openai/deployments/dep" in url
     assert headers["api-key"] == ""
     assert body["messages"]
+
+
+def test_build_azure_request_v1_base_uses_openai_compatible_endpoint(service):
+    request = ChatCompletionRequest(
+        model="gpt-5.2",
+        messages=[ChatMessage(role="user", content="hi")],
+    )
+    provider = _make_provider(
+        provider_type=LLMProviderType.AZURE_OPENAI,
+        api_base="https://ecliso-ai.openai.azure.com/openai/v1/",
+        config={"deployment_name": "ignored-deployment"},
+    )
+    model = _make_model(model_id="gpt-5.2")
+
+    url, headers, body = service._build_azure_request(request, provider, model)
+
+    assert url == "https://ecliso-ai.openai.azure.com/openai/v1/chat/completions"
+    assert headers["api-key"] == ""
+    assert body["model"] == "gpt-5.2"
+    assert body["messages"][0]["content"] == "hi"
 
 
 @pytest.mark.asyncio
@@ -1106,6 +1126,23 @@ def test_build_azure_request_no_defaults(service):
 
     assert "temperature" not in body
     assert "max_tokens" not in body
+
+
+def test_build_openai_responses_request_azure_v1_base(service):
+    request = ResponsesAPIRequest(model="gpt-5.2", input="Say hello")
+    provider = _make_provider(
+        provider_type=LLMProviderType.AZURE_OPENAI,
+        api_base="https://ecliso-ai.openai.azure.com/openai/v1/",
+        config={"deployment_name": "ignored-deployment"},
+    )
+    model = _make_model(model_id="gpt-5.2")
+
+    url, headers, body = service._build_openai_responses_request(request, provider, model)
+
+    assert url == "https://ecliso-ai.openai.azure.com/openai/v1/responses"
+    assert headers["api-key"] == ""
+    assert body["model"] == "gpt-5.2"
+    assert body["input"] == "Say hello"
 
 
 def test_build_anthropic_request_explicit_temperature(service):

@@ -222,6 +222,33 @@ class LLMProxyService:
             logger.error(f"Failed to decode API key for provider {provider.name}: {e}")
             return None
 
+    @staticmethod
+    def _resolve_azure_api_base(provider: LLMProvider, provider_config: Dict[str, Any]) -> str:
+        """Return the configured Azure API base.
+
+        Supports both the legacy Azure resource base URL
+        (``https://resource.openai.azure.com``) and the newer OpenAI-compatible
+        Azure v1 base URL (``https://resource.openai.azure.com/openai/v1``).
+
+        Args:
+            provider: LLM provider instance.
+            provider_config: Runtime provider config.
+
+        Returns:
+            Azure API base URL, or an empty string when not configured.
+        """
+        resource_name = provider_config.get("resource_name", "")
+        if provider.api_base:
+            return provider.api_base.rstrip("/")
+        if resource_name:
+            return f"https://{resource_name}.openai.azure.com"
+        return ""
+
+    @staticmethod
+    def _is_azure_openai_v1_base(api_base: str) -> bool:
+        """Return whether an Azure API base points at the OpenAI-compatible v1 surface."""
+        return api_base.rstrip("/").lower().endswith("/openai/v1")
+
     def _build_openai_request(
         self,
         request: ChatCompletionRequest,
@@ -305,16 +332,14 @@ class LLMProxyService:
 
         # Get Azure-specific config
         deployment_name = provider_config.get("deployment_name") or provider_config.get("deployment") or model.model_id
-        resource_name = provider_config.get("resource_name", "")
         api_version = provider_config.get("api_version") or provider.api_version or "2024-02-15-preview"
+        base_url = self._resolve_azure_api_base(provider, provider_config)
+        use_v1_api = self._is_azure_openai_v1_base(base_url)
 
-        # Build base URL from resource name if not provided
-        if not provider.api_base and resource_name:
-            base_url = f"https://{resource_name}.openai.azure.com"
+        if use_v1_api:
+            url = f"{base_url}/chat/completions"
         else:
-            base_url = provider.api_base or ""
-
-        url = f"{base_url.rstrip('/')}/openai/deployments/{deployment_name}/chat/completions?api-version={api_version}"
+            url = f"{base_url}/openai/deployments/{deployment_name}/chat/completions?api-version={api_version}"
 
         headers = {
             "Content-Type": "application/json",
@@ -325,6 +350,8 @@ class LLMProxyService:
         body: Dict[str, Any] = {
             "messages": [msg.model_dump(exclude_none=True) for msg in request.messages],
         }
+        if use_v1_api:
+            body["model"] = model.model_id
 
         if request.temperature is not None:
             body["temperature"] = request.temperature
@@ -972,13 +999,12 @@ class LLMProxyService:
 
         if provider.provider_type == LLMProviderType.AZURE_OPENAI:
             deployment_name = provider_config.get("deployment_name") or provider_config.get("deployment") or model.model_id
-            resource_name = provider_config.get("resource_name", "")
             api_version = provider_config.get("api_version") or provider.api_version or "2025-04-01-preview"
-            if not provider.api_base and resource_name:
-                base_url = f"https://{resource_name}.openai.azure.com"
+            base_url = self._resolve_azure_api_base(provider, provider_config)
+            if self._is_azure_openai_v1_base(base_url):
+                url = f"{base_url}/responses"
             else:
-                base_url = provider.api_base or ""
-            url = f"{base_url.rstrip('/')}/openai/deployments/{deployment_name}/responses?api-version={api_version}"
+                url = f"{base_url}/openai/deployments/{deployment_name}/responses?api-version={api_version}"
             headers: Dict[str, str] = {
                 "Content-Type": "application/json",
                 "api-key": api_key or "",

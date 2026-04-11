@@ -234,7 +234,7 @@ PROVIDER_CONFIGS: Dict[str, ProviderConfigDefinition] = {
         api_key_help="Azure OpenAI API key from Azure Portal",
         requires_api_base=True,
         api_base_default="https://{resource}.openai.azure.com",
-        api_base_help="Format: https://{resource-name}.openai.azure.com",
+        api_base_help="Formats: https://{resource-name}.openai.azure.com or https://{resource-name}.openai.azure.com/openai/v1",
         config_fields=[
             ProviderFieldDefinition(
                 name="deployment_name",
@@ -259,7 +259,7 @@ PROVIDER_CONFIGS: Dict[str, ProviderConfigDefinition] = {
                 required=False,
                 default_value="2024-02-15-preview",
                 placeholder="2024-02-15-preview",
-                help_text="Azure OpenAI API version",
+                help_text="Azure OpenAI API version for legacy deployment-based endpoints; not needed when api_base already points to /openai/v1",
             ),
         ],
     ),
